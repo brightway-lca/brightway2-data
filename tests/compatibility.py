@@ -17,7 +17,8 @@ from bw2data import (
     projects,
     weightings,
 )
-from bw2data.errors import UnknownObject
+from bw2data.compat import get_database_filepath
+from bw2data.errors import Brightway2Project, UnknownObject
 from bw2data.tests import bw2test
 
 from .fixtures import biosphere, food, food2, lcia
@@ -405,8 +406,7 @@ def test_get_multilca_data_objs_partial_method_config():
     assert Method(("foo",)).datapackage().metadata["name"] in object_names
 
 
-@bw2test
-def test_get_multilca_data_objs_processes_dirty_databases():
+def _dirty_foreground():
     # https://github.com/brightway-lca/brightway2-calc/issues/183
     # A database built node by node is dirty, and its ``depends`` is only filled in
     # when it is processed, so its background databases would be left out
@@ -422,6 +422,12 @@ def test_get_multilca_data_objs_processes_dirty_databases():
     ).save()
     assert databases["fg"].get("dirty")
     assert databases["fg"]["depends"] == []
+    return node
+
+
+@bw2test
+def test_get_multilca_data_objs_processes_dirty_databases():
+    node = _dirty_foreground()
 
     objs = get_multilca_data_objs(
         functional_units={"a": {node.id: 1}},
@@ -432,3 +438,76 @@ def test_get_multilca_data_objs_processes_dirty_databases():
     assert not databases["fg"].get("dirty")
     assert Database("fg").datapackage().metadata["name"] in object_names
     assert Database("biosphere").datapackage().metadata["name"] in object_names
+
+
+@pytest.mark.parametrize(
+    "functional_units,method_config,error",
+    [
+        ({"a": {("fg", "a"): 1}}, {"impact_categories": [("foo",)]}, ValueError),
+        ({"a": {12345: 1}}, {"impact_categories": [("foo",)]}, UnknownObject),
+        (None, {"impact_categories": [("missing",)]}, ValueError),
+        (None, {"normalizations": [("missing",)]}, ValueError),
+        (None, {"weightings": [("missing",)]}, ValueError),
+    ],
+)
+@bw2test
+def test_get_multilca_data_objs_invalid_arguments_process_nothing(
+    functional_units, method_config, error
+):
+    node = _dirty_foreground()
+    if functional_units is None:
+        functional_units = {"a": {node.id: 1}}
+
+    with pytest.raises(error):
+        get_multilca_data_objs(functional_units=functional_units, method_config=method_config)
+    assert databases["fg"].get("dirty")
+
+
+@bw2test
+def test_get_multilca_data_objs_no_functional_units():
+    Database("biosphere").write(biosphere)
+    Method(("foo",)).write(lcia)
+
+    for functional_units in ({}, {"a": {}}):
+        objs = get_multilca_data_objs(
+            functional_units=functional_units,
+            method_config={"impact_categories": [("foo",)]},
+        )
+        assert [obj.metadata["name"] for obj in objs] == [
+            Method(("foo",)).datapackage().metadata["name"]
+        ]
+
+
+@bw2test
+def test_get_multilca_data_objs_brightway2_project():
+    node = _dirty_foreground()
+    projects.dataset.data["25"] = False
+
+    with pytest.raises(Brightway2Project):
+        get_multilca_data_objs(
+            functional_units={"a": {node.id: 1}},
+            method_config={"impact_categories": [("foo",)]},
+        )
+    assert databases["fg"].get("dirty")
+
+
+def test_get_multilca_data_objs_arguments_required():
+    with pytest.raises(TypeError, match="missing 2 required positional arguments"):
+        get_multilca_data_objs()
+
+
+@bw2test
+def test_get_database_filepath_processes_dirty_databases():
+    _dirty_foreground()
+
+    filepaths = get_database_filepath({("fg", "a"): 1})
+
+    assert not databases["fg"].get("dirty")
+    assert sorted(filepaths) == sorted(
+        [Database("fg").filepath_processed(), Database("biosphere").filepath_processed()]
+    )
+
+
+@bw2test
+def test_get_database_filepath_no_functional_unit():
+    assert get_database_filepath({}) == []
