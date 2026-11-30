@@ -165,6 +165,9 @@ def get_multilca_data_objs(
     functional_units=Dict[str, dict], method_config=Dict[str, Union[list, dict]]
 ) -> List[DatapackageBase]:
     """Get all the datapackages needed for a complete MultiLCA calculation."""
+    # Process dirty databases first, as their ``depends`` (used by ``find_graph_dependents``
+    # below) is only updated when they are processed
+    databases.clean()
     input_database_names = set()
 
     if hasattr(method_config, "impact_categories") and hasattr(method_config, "model_dump"):

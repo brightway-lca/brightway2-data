@@ -403,3 +403,32 @@ def test_get_multilca_data_objs_partial_method_config():
     assert Normalization(("normal",)).datapackage().metadata["name"] not in object_names
     assert Weighting(("weight",)).datapackage().metadata["name"] not in object_names
     assert Method(("foo",)).datapackage().metadata["name"] in object_names
+
+
+@bw2test
+def test_get_multilca_data_objs_processes_dirty_databases():
+    # https://github.com/brightway-lca/brightway2-calc/issues/183
+    # A database built node by node is dirty, and its ``depends`` is only filled in
+    # when it is processed, so its background databases would be left out
+    Database("biosphere").write(biosphere)
+    Method(("foo",)).write(lcia)
+    fg = Database("fg")
+    fg.register()
+    node = fg.new_node(code="a", name="a", unit="kg", type="process")
+    node.save()
+    node.new_edge(input=node, amount=1, type="production").save()
+    node.new_edge(
+        input=get_node(database="biosphere", code="1"), amount=2, type="biosphere"
+    ).save()
+    assert databases["fg"].get("dirty")
+    assert databases["fg"]["depends"] == []
+
+    objs = get_multilca_data_objs(
+        functional_units={"a": {node.id: 1}},
+        method_config={"impact_categories": [("foo",)]},
+    )
+    object_names = [obj.metadata["name"] for obj in objs]
+
+    assert not databases["fg"].get("dirty")
+    assert Database("fg").datapackage().metadata["name"] in object_names
+    assert Database("biosphere").datapackage().metadata["name"] in object_names
