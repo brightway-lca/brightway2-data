@@ -157,19 +157,28 @@ def prepare_lca_inputs(
 
 def get_database_filepath(functional_unit):
     """Get filepaths for all databases in supply chain of `functional_unit`"""
-    dbs = set.union(*[Database(key[0]).find_graph_dependents() for key in functional_unit])
+    # Process dirty databases first, as their ``depends`` (used by ``find_graph_dependents``
+    # below) is only updated when they are processed
+    databases.clean()
+    dbs = set().union(*[Database(key[0]).find_graph_dependents() for key in functional_unit])
     return [Database(obj).filepath_processed() for obj in dbs]
 
 
 def get_multilca_data_objs(
-    functional_units=Dict[str, dict], method_config=Dict[str, Union[list, dict]]
+    functional_units: Dict[str, dict], method_config: Dict[str, Union[list, dict]]
 ) -> List[DatapackageBase]:
     """Get all the datapackages needed for a complete MultiLCA calculation."""
+    if not projects.dataset.data.get("25"):
+        raise Brightway2Project(
+            "Please use `projects.migrate_project_25` before calculating using Brightway 2.5"
+        )
+
     input_database_names = set()
 
     if hasattr(method_config, "impact_categories") and hasattr(method_config, "model_dump"):
         method_config = method_config.model_dump(exclude_none=True)
 
+    # Check all arguments before processing anything
     for v_dict in functional_units.values():
         for obj in v_dict:
             if not isinstance(obj, int):
@@ -181,25 +190,29 @@ def get_multilca_data_objs(
             except UnknownObject:
                 raise UnknownObject(f"Functional unit id {obj} is not in this project")
 
-    complete_database_names = set.union(
+    impact_categories = set(method_config.get("impact_categories") or [])
+    for ic in impact_categories:
+        if ic not in methods:
+            raise ValueError(f"Impact category (`Method`) {ic} not in this project")
+    for n in method_config.get("normalizations") or []:
+        if n not in normalizations:
+            raise ValueError(f"Normalization {n} not in this project")
+    for w in method_config.get("weightings") or []:
+        if w not in weightings:
+            raise ValueError(f"Weighting {w} not in this project")
+
+    # Process dirty databases first, as their ``depends`` (used by ``find_graph_dependents``
+    # below) is only updated when they are processed
+    databases.clean()
+
+    complete_database_names = set().union(
         *[Database(db_label).find_graph_dependents() for db_label in input_database_names]
     )
     data_objs = [Database(obj).datapackage() for obj in complete_database_names]
-
-    if method_config.get("impact_categories", []):
-        for ic in set(method_config.get("impact_categories", [])):
-            if ic not in methods:
-                raise ValueError(f"Impact category (`Method`) {ic} not in this project")
-            data_objs.append(Method(ic).datapackage())
-    if method_config.get("normalizations", []):
-        for n in method_config.get("normalizations", []):
-            if n not in normalizations:
-                raise ValueError(f"Normalization {n} not in this project")
-            data_objs.append(Normalization(n).datapackage())
-    if method_config.get("weightings", []):
-        for w in method_config.get("weightings", []):
-            if w not in weightings:
-                raise ValueError(f"Weighting {w} not in this project")
-            data_objs.append(Weighting(w).datapackage())
+    data_objs.extend(Method(ic).datapackage() for ic in impact_categories)
+    data_objs.extend(
+        Normalization(n).datapackage() for n in method_config.get("normalizations") or []
+    )
+    data_objs.extend(Weighting(w).datapackage() for w in method_config.get("weightings") or [])
 
     return data_objs
