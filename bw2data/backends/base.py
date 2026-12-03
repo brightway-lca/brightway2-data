@@ -96,7 +96,7 @@ def tqdm_wrapper(iterable, is_test):
         return tqdm(iterable)
 
 
-class NodeIndex:
+class _NodeIndex:
     """Ids and types of the nodes of each database, read once per database.
 
     Processing looks up the ids of the input and output of every edge. Joining the edge and
@@ -132,14 +132,14 @@ class NodeIndex:
 
 
 def _edges_qs(
-    database_name: str, edge_types: Iterable[str], nodes: Optional[NodeIndex] = None
+    database_name: str, edge_types: Iterable[str], nodes: Optional[_NodeIndex] = None
 ) -> Iterable:
     """Edges of ``edge_types`` whose output is a process node in ``database_name``, as tuples of
     ``(data, row, col, input_database, input_code, output_database, output_code)``, ordered by
     output code. ``row`` is ``None`` if the input doesn't exist.
 
     The ordering lets ``process`` see all edges of a column together, without another read."""
-    nodes = nodes or NodeIndex()
+    nodes = nodes or _NodeIndex()
     targets = nodes.nodes(database_name)
     process_types = set(labels.process_node_types)
     qs = (
@@ -172,8 +172,8 @@ def _edges_qs(
         )
 
 
-def get_technosphere_qs(
-    database_name: str, edge_types: Iterable[str], nodes: Optional[NodeIndex] = None
+def _get_technosphere_qs(
+    database_name: str, edge_types: Iterable[str], nodes: Optional[_NodeIndex] = None
 ) -> Iterable:
     """Technosphere edges of process nodes in ``database_name``, ordered by output (column) code.
 
@@ -182,12 +182,43 @@ def get_technosphere_qs(
     return _edges_qs(database_name, edge_types, nodes)
 
 
-get_technosphere_positive_qs = partial(
-    get_technosphere_qs, edge_types=labels.technosphere_positive_edge_types
+_get_technosphere_positive_qs = partial(
+    _get_technosphere_qs, edge_types=labels.technosphere_positive_edge_types
 )
-get_technosphere_negative_qs = partial(
-    get_technosphere_qs, edge_types=labels.technosphere_negative_edge_types
+_get_technosphere_negative_qs = partial(
+    _get_technosphere_qs, edge_types=labels.technosphere_negative_edge_types
 )
+
+
+def _deprecated_qs(name: str) -> None:
+    warnings.warn(
+        f"`{name}` is internal to `Database.process()` and will be removed. It yields the "
+        "edges ordered by output code, no longer by output id.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+
+
+def get_technosphere_qs(database_name: str, edge_types: Iterable[str]) -> Iterable:
+    """Deprecated: internal to ``Database.process()``."""
+    _deprecated_qs("get_technosphere_qs")
+    return _get_technosphere_qs(database_name, edge_types)
+
+
+def get_technosphere_positive_qs(
+    database_name: str, edge_types: Iterable[str] = labels.technosphere_positive_edge_types
+) -> Iterable:
+    """Deprecated: internal to ``Database.process()``."""
+    _deprecated_qs("get_technosphere_positive_qs")
+    return _get_technosphere_qs(database_name, edge_types)
+
+
+def get_technosphere_negative_qs(
+    database_name: str, edge_types: Iterable[str] = labels.technosphere_negative_edge_types
+) -> Iterable:
+    """Deprecated: internal to ``Database.process()``."""
+    _deprecated_qs("get_technosphere_negative_qs")
+    return _get_technosphere_qs(database_name, edge_types)
 
 
 def set_reference_flags(edges: List[dict]) -> bool:
@@ -222,9 +253,15 @@ def set_reference_flags(edges: List[dict]) -> bool:
     return bool(candidates)
 
 
-def get_biosphere_qs(database_name: str, nodes: Optional[NodeIndex] = None) -> Iterable:
-    """Biosphere edges of process nodes in ``database_name``; see ``get_technosphere_qs``."""
+def _get_biosphere_qs(database_name: str, nodes: Optional[_NodeIndex] = None) -> Iterable:
+    """Biosphere edges of process nodes in ``database_name``; see ``_get_technosphere_qs``."""
     return _edges_qs(database_name, labels.biosphere_edge_types, nodes)
+
+
+def get_biosphere_qs(database_name: str) -> Iterable:
+    """Deprecated: internal to ``Database.process()``."""
+    _deprecated_qs("get_biosphere_qs")
+    return _get_biosphere_qs(database_name)
 
 
 class SQLiteBackend(ProcessedDataStore):
@@ -1347,11 +1384,26 @@ Here are the type values usually used for nodes:
     def exchange_data_iterator(self, qs_func, dependents, flip=False):
         """Iterate over exchanges and format for ``bw_processing`` arrays.
 
-        ``dependents`` is a set of dependent database names.
+        ``process()`` builds the biosphere and technosphere matrices with this method, so
+        subclasses can override it to change the matrix entries made for each edge (call the
+        parent method and change, drop or add to what it yields).
 
-        ``flip`` means flip the numeric sign; see ``bw_processing`` docs.
+        ``qs_func`` is called as ``qs_func(self.name)``, and yields tuples of ``(data, row, col,
+        input_database, input_code, output_database, output_code)``: ``data`` is the exchange
+        data, ``row`` and ``col`` are the ids of the input and output nodes (``row`` is ``None``
+        if the input doesn't exist). The functions ``process()`` passes are internal and may
+        change; overrides should only pass ``qs_func`` on.
 
-        Uses raw sqlite3 to retrieve data for ~2x speed boost."""
+        Yields one dict per edge, with the uncertainty fields of the edge, ``row``, ``col``,
+        ``flip``, and the other values of the exchange data (e.g. ``type`` and ``functional``,
+        which ``set_reference_flags`` reads). For the technosphere, ``process()`` relies on all
+        entries of one column coming one after another; an override which changes ``col`` must
+        keep them together.
+
+        ``dependents`` is a set of database names, to which the input database of every edge
+        from another database is added.
+
+        ``flip`` means flip the numeric sign; see ``bw_processing`` docs."""
         for line in qs_func(self.name):
             (
                 data,
@@ -1462,15 +1514,15 @@ Here are the type values usually used for nodes:
         )
         self._add_inventory_geomapping_to_datapackage(dp)
 
-        # Node ids are looked up in Python instead of joined in SQL; see ``NodeIndex``
-        nodes = NodeIndex()
+        # Node ids are looked up in Python instead of joined in SQL; see ``_NodeIndex``
+        nodes = _NodeIndex()
         targets = nodes.nodes(self.name)
 
         dp.add_persistent_vector_from_iterator(
             matrix="biosphere_matrix",
             name=clean_datapackage_name(self.name + " biosphere matrix"),
             dict_iterator=self.exchange_data_iterator(
-                partial(get_biosphere_qs, nodes=nodes), dependents
+                partial(_get_biosphere_qs, nodes=nodes), dependents
             ),
         )
 
@@ -1484,10 +1536,10 @@ Here are the type values usually used for nodes:
             code_of = {id_: code for code, (id_, _) in targets.items()}
             edges = heapq.merge(
                 self.exchange_data_iterator(
-                    partial(get_technosphere_negative_qs, nodes=nodes), dependents, flip=True
+                    partial(_get_technosphere_negative_qs, nodes=nodes), dependents, flip=True
                 ),
                 self.exchange_data_iterator(
-                    partial(get_technosphere_positive_qs, nodes=nodes), dependents
+                    partial(_get_technosphere_positive_qs, nodes=nodes), dependents
                 ),
                 key=lambda edge: code_of[edge["col"]],
             )

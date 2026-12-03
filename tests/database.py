@@ -345,6 +345,38 @@ def test_write_sets_databases_number_attribute():
 
 
 @bw2test
+def test_deprecated_edge_querysets():
+    from bw2data.backends import base
+
+    Database("bio").write({("bio", "f"): {"name": "f", "type": "emission"}})
+    Database("t").write(
+        {
+            ("t", "a"): {
+                "exchanges": [
+                    {"input": ("t", "a"), "amount": 1, "type": "production"},
+                    {"input": ("t", "b"), "amount": 2, "type": "technosphere"},
+                    {"input": ("bio", "f"), "amount": 3, "type": "biosphere"},
+                ]
+            },
+            ("t", "b"): {},
+        }
+    )
+    a, b, f = get_id(("t", "a")), get_id(("t", "b")), get_id(("bio", "f"))
+    expected = {
+        "get_biosphere_qs": [(f, a, "bio", "f")],
+        "get_technosphere_positive_qs": [(a, a, "t", "a")],
+        "get_technosphere_negative_qs": [(b, a, "t", "b")],
+    }
+    for name, rows in expected.items():
+        with pytest.warns(DeprecationWarning, match=name):
+            qs = getattr(base, name)("t")
+        assert [(row, col, db, code) for _, row, col, db, code, _, _ in qs] == rows
+    with pytest.warns(DeprecationWarning, match="get_technosphere_qs"):
+        qs = base.get_technosphere_qs("t", ["technosphere"])
+    assert [row[1:3] for row in qs] == [(b, a)]
+
+
+@bw2test
 def test_process_unknown_object():
     database = Database("testy")
     data = {
