@@ -224,6 +224,50 @@ def test_editable_database_links_to_extension(files):
     Database("mine").process()
 
 
+def test_processing_does_not_join_the_activity_view(files, caplog):
+    # #370: with extensions attached, the activity table is a UNION ALL view, which SQLite
+    # can't join using the indexes of each file; without statistics, processing scanned the
+    # whole view for every edge. Node ids are looked up in Python instead.
+    import logging
+
+    from bw2data.backends.schema import get_id
+    from bw2data.errors import UnknownObject
+
+    attach(*specs(files))
+    Database("mine").write(
+        {
+            ("mine", "x"): {
+                "name": "x",
+                "exchanges": [
+                    {"input": ("mine", "x"), "amount": 1, "type": "production"},
+                    {"input": ("inv", "a"), "amount": 2, "type": "technosphere"},
+                    {"input": ("bio", "1"), "amount": 3, "type": "biosphere"},
+                ],
+            }
+        },
+        process=False,
+    )
+    with caplog.at_level(logging.DEBUG, logger="peewee"):
+        Database("mine").process()
+    queries = [str(record.args or record.msg) for record in caplog.records]
+    assert any("lci_activitydataset" in query for query in queries)
+    assert not [q for q in queries if "JOIN" in q.upper() and "activitydataset" in q]
+
+    x, a, flow = get_id(("mine", "x")), get_id(("inv", "a")), get_id(("bio", "1"))
+    dp = Database("mine").datapackage()
+    technosphere = dp.get_resource("mine_technosphere_matrix.indices")[0]
+    biosphere = dp.get_resource("mine_biosphere_matrix.indices")[0]
+    assert sorted(map(tuple, technosphere.tolist())) == sorted([(x, x), (a, x)])
+    assert list(map(tuple, biosphere.tolist())) == [(flow, x)]
+    assert databases["mine"]["depends"] == ["bio", "inv"]
+
+    # An input missing from an extension database is still an error
+    node = get_node(database="mine", code="x")
+    node.new_edge(input=("bio", "nope"), amount=1, type="biosphere").save()
+    with pytest.raises(UnknownObject):
+        Database("mine").process()
+
+
 def test_single_saves_and_metadata_saves(files):
     attach(*specs(files))
     Database("mine").register()

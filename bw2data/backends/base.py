@@ -21,7 +21,7 @@ from bw_processing import (
     load_datapackage,
 )
 from fsspec.implementations.zip import ZipFileSystem
-from peewee import JOIN, DoesNotExist, fn
+from peewee import DoesNotExist, fn
 from tqdm import tqdm
 
 from bw2data import config, databases, geomapping
@@ -44,7 +44,6 @@ from bw2data.backends.schema import (
     ActivityDataset,
     ExchangeDataset,
     _insert_many,
-    get_id,
 )
 from bw2data.backends.typos import (
     check_activity_keys,
@@ -97,57 +96,129 @@ def tqdm_wrapper(iterable, is_test):
         return tqdm(iterable)
 
 
-def get_technosphere_qs(database_name: str, edge_types: Iterable[str]) -> Iterable:
-    """Technosphere edges of process nodes in ``database_name``, ordered by output (column) id.
+class _NodeIndex:
+    """Ids and types of the nodes of each database, read once per database.
+
+    Processing looks up the ids of the input and output of every edge. Joining the edge and
+    node tables in SQL would do this, but with extensions attached both are ``UNION ALL`` views,
+    which SQLite can't join using the indexes of each file: without table statistics it scans
+    the whole node view for every edge (see #370). Reading the nodes of a database with
+    ``WHERE database = ?`` does use the index of each file, and only the databases which edges
+    refer to are read."""
+
+    def __init__(self):
+        self._databases = {}
+
+    def nodes(self, database: str) -> dict:
+        """``{code: (id, type)}`` for the nodes of ``database``."""
+        try:
+            return self._databases[database]
+        except KeyError:
+            nodes = self._databases[database] = {
+                code: (id_, type_)
+                for code, id_, type_ in ActivityDataset.select(
+                    ActivityDataset.code, ActivityDataset.id, ActivityDataset.type
+                )
+                .where(ActivityDataset.database == database)
+                .tuples()
+                .iterator()
+            }
+            return nodes
+
+    def id(self, database: str, code: str) -> Optional[int]:
+        """The id of the node ``(database, code)``, or ``None`` if it doesn't exist."""
+        node = self.nodes(database).get(code)
+        return None if node is None else node[0]
+
+
+def _edges_qs(
+    database_name: str, edge_types: Iterable[str], nodes: Optional[_NodeIndex] = None
+) -> Iterable:
+    """Edges of ``edge_types`` whose output is a process node in ``database_name``, as tuples of
+    ``(data, row, col, input_database, input_code, output_database, output_code)``, ordered by
+    output code. ``row`` is ``None`` if the input doesn't exist.
 
     The ordering lets ``process`` see all edges of a column together, without another read."""
-    Source = ActivityDataset.alias()
-    Target = ActivityDataset.alias()
-    return (
+    nodes = nodes or _NodeIndex()
+    targets = nodes.nodes(database_name)
+    process_types = set(labels.process_node_types)
+    qs = (
         ExchangeDataset.select(
             ExchangeDataset.data,
-            Source.id,
-            Target.id,
             ExchangeDataset.input_database,
             ExchangeDataset.input_code,
-            ExchangeDataset.output_database,
             ExchangeDataset.output_code,
-        )
-        .join(
-            Source,
-            # Use a left join to get invalid edges and raise error
-            join_type=JOIN.LEFT_OUTER,
-            on=(
-                (ExchangeDataset.input_code == Source.code)
-                & (ExchangeDataset.input_database == Source.database)
-            ),
-        )
-        .switch(ExchangeDataset)
-        .join(
-            Target,
-            join_type=JOIN.LEFT_OUTER,
-            on=(
-                (ExchangeDataset.output_code == Target.code)
-                & (ExchangeDataset.output_database == Target.database)
-            ),
         )
         .where(
             (ExchangeDataset.output_database == database_name)
             & (ExchangeDataset.type << edge_types)
-            & (Target.type << labels.process_node_types)
         )
-        .order_by(Target.id, ExchangeDataset.id)
+        .order_by(ExchangeDataset.output_code, ExchangeDataset.id)
         .tuples()
         .iterator()
     )
+    for data, input_database, input_code, output_code in qs:
+        target = targets.get(output_code)
+        if target is None or target[1] not in process_types:
+            continue
+        yield (
+            data,
+            nodes.id(input_database, input_code),
+            target[0],
+            input_database,
+            input_code,
+            database_name,
+            output_code,
+        )
 
 
-get_technosphere_positive_qs = partial(
-    get_technosphere_qs, edge_types=labels.technosphere_positive_edge_types
+def _get_technosphere_qs(
+    database_name: str, edge_types: Iterable[str], nodes: Optional[_NodeIndex] = None
+) -> Iterable:
+    """Technosphere edges of process nodes in ``database_name``, ordered by output (column) code.
+
+    Yields ``(data, row, col, input_database, input_code, output_database, output_code)``.
+    ``nodes`` can be shared between calls, so each database is read only once."""
+    return _edges_qs(database_name, edge_types, nodes)
+
+
+_get_technosphere_positive_qs = partial(
+    _get_technosphere_qs, edge_types=labels.technosphere_positive_edge_types
 )
-get_technosphere_negative_qs = partial(
-    get_technosphere_qs, edge_types=labels.technosphere_negative_edge_types
+_get_technosphere_negative_qs = partial(
+    _get_technosphere_qs, edge_types=labels.technosphere_negative_edge_types
 )
+
+
+def _deprecated_qs(name: str) -> None:
+    warnings.warn(
+        f"`{name}` is internal to `Database.process()` and will be removed. It yields the "
+        "edges ordered by output code, no longer by output id.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+
+
+def get_technosphere_qs(database_name: str, edge_types: Iterable[str]) -> Iterable:
+    """Deprecated: internal to ``Database.process()``."""
+    _deprecated_qs("get_technosphere_qs")
+    return _get_technosphere_qs(database_name, edge_types)
+
+
+def get_technosphere_positive_qs(
+    database_name: str, edge_types: Iterable[str] = labels.technosphere_positive_edge_types
+) -> Iterable:
+    """Deprecated: internal to ``Database.process()``."""
+    _deprecated_qs("get_technosphere_positive_qs")
+    return _get_technosphere_qs(database_name, edge_types)
+
+
+def get_technosphere_negative_qs(
+    database_name: str, edge_types: Iterable[str] = labels.technosphere_negative_edge_types
+) -> Iterable:
+    """Deprecated: internal to ``Database.process()``."""
+    _deprecated_qs("get_technosphere_negative_qs")
+    return _get_technosphere_qs(database_name, edge_types)
 
 
 def set_reference_flags(edges: List[dict]) -> bool:
@@ -182,44 +253,15 @@ def set_reference_flags(edges: List[dict]) -> bool:
     return bool(candidates)
 
 
+def _get_biosphere_qs(database_name: str, nodes: Optional[_NodeIndex] = None) -> Iterable:
+    """Biosphere edges of process nodes in ``database_name``; see ``_get_technosphere_qs``."""
+    return _edges_qs(database_name, labels.biosphere_edge_types, nodes)
+
+
 def get_biosphere_qs(database_name: str) -> Iterable:
-    Source = ActivityDataset.alias()
-    Target = ActivityDataset.alias()
-    return (
-        ExchangeDataset.select(
-            ExchangeDataset.data,
-            Source.id,
-            Target.id,
-            ExchangeDataset.input_database,
-            ExchangeDataset.input_code,
-            ExchangeDataset.output_database,
-            ExchangeDataset.output_code,
-        )
-        .join(
-            Source,
-            join_type=JOIN.LEFT_OUTER,
-            on=(
-                (ExchangeDataset.input_code == Source.code)
-                & (ExchangeDataset.input_database == Source.database)
-            ),
-        )
-        .switch(ExchangeDataset)
-        .join(
-            Target,
-            join_type=JOIN.LEFT_OUTER,
-            on=(
-                (ExchangeDataset.output_code == Target.code)
-                & (ExchangeDataset.output_database == Target.database)
-            ),
-        )
-        .where(
-            (ExchangeDataset.output_database == database_name)
-            & (ExchangeDataset.type << labels.biosphere_edge_types)
-            & (Target.type << labels.process_node_types)
-        )
-        .tuples()
-        .iterator()
-    )
+    """Deprecated: internal to ``Database.process()``."""
+    _deprecated_qs("get_biosphere_qs")
+    return _get_biosphere_qs(database_name)
 
 
 class SQLiteBackend(ProcessedDataStore):
@@ -1342,11 +1384,26 @@ Here are the type values usually used for nodes:
     def exchange_data_iterator(self, qs_func, dependents, flip=False):
         """Iterate over exchanges and format for ``bw_processing`` arrays.
 
-        ``dependents`` is a set of dependent database names.
+        ``process()`` builds the biosphere and technosphere matrices with this method, so
+        subclasses can override it to change the matrix entries made for each edge (call the
+        parent method and change, drop or add to what it yields).
 
-        ``flip`` means flip the numeric sign; see ``bw_processing`` docs.
+        ``qs_func`` is called as ``qs_func(self.name)``, and yields tuples of ``(data, row, col,
+        input_database, input_code, output_database, output_code)``: ``data`` is the exchange
+        data, ``row`` and ``col`` are the ids of the input and output nodes (``row`` is ``None``
+        if the input doesn't exist). The functions ``process()`` passes are internal and may
+        change; overrides should only pass ``qs_func`` on.
 
-        Uses raw sqlite3 to retrieve data for ~2x speed boost."""
+        Yields one dict per edge, with the uncertainty fields of the edge, ``row``, ``col``,
+        ``flip``, and the other values of the exchange data (e.g. ``type`` and ``functional``,
+        which ``set_reference_flags`` reads). For the technosphere, ``process()`` relies on all
+        entries of one column coming one after another; an override which changes ``col`` must
+        keep them together.
+
+        ``dependents`` is a set of database names, to which the input database of every edge
+        from another database is added.
+
+        ``flip`` means flip the numeric sign; see ``bw_processing`` docs."""
         for line in qs_func(self.name):
             (
                 data,
@@ -1457,53 +1514,56 @@ Here are the type values usually used for nodes:
         )
         self._add_inventory_geomapping_to_datapackage(dp)
 
+        # Node ids are looked up in Python instead of joined in SQL; see ``_NodeIndex``
+        nodes = _NodeIndex()
+        targets = nodes.nodes(self.name)
+
         dp.add_persistent_vector_from_iterator(
             matrix="biosphere_matrix",
             name=clean_datapackage_name(self.name + " biosphere matrix"),
-            dict_iterator=self.exchange_data_iterator(get_biosphere_qs, dependents),
+            dict_iterator=self.exchange_data_iterator(
+                partial(_get_biosphere_qs, nodes=nodes), dependents
+            ),
         )
 
-        # Figure out when the production exchanges are implicit
-        implicit_production_qs = (
-            # Get all codes
-            ActivityDataset.select(ActivityDataset.code)
-            .where(
-                # Get correct database name
-                ActivityDataset.database == self.name,
-                # Only consider `process` type activities
-                ActivityDataset.type << labels.implicit_production_allowed_node_types,
-                # But exclude activities that already have production exchanges
-                ~(
-                    ActivityDataset.code
-                    << ExchangeDataset.select(
-                        # Get codes to exclude
-                        ExchangeDataset.output_code
-                    ).where(
-                        ExchangeDataset.output_database == self.name,
-                        ExchangeDataset.type << labels.technosphere_positive_edge_types,
-                    )
-                ),
-            )
-            .tuples()
-        )
         flagged_columns = set()
 
         def technosphere_iterator():
-            # Both querysets are ordered by column, so merging them gives all edges of a
-            # column together, and reference exchanges can be flagged as the data is read.
+            # Both querysets are ordered by output code, so merging them on it gives all edges
+            # of a column together, and reference exchanges can be flagged as the data is read.
+            # The order of the edges doesn't matter otherwise: ``bw_processing`` sorts the
+            # arrays. SQLite compares codes as UTF-8 bytes, which orders them like Python does.
+            code_of = {id_: code for code, (id_, _) in targets.items()}
             edges = heapq.merge(
-                self.exchange_data_iterator(get_technosphere_negative_qs, dependents, flip=True),
-                self.exchange_data_iterator(get_technosphere_positive_qs, dependents),
-                key=itemgetter("col"),
+                self.exchange_data_iterator(
+                    partial(_get_technosphere_negative_qs, nodes=nodes), dependents, flip=True
+                ),
+                self.exchange_data_iterator(
+                    partial(_get_technosphere_positive_qs, nodes=nodes), dependents
+                ),
+                key=lambda edge: code_of[edge["col"]],
             )
             for col, column_edges in itertools.groupby(edges, key=itemgetter("col")):
                 column_edges = list(column_edges)
                 if set_reference_flags(column_edges):
                     flagged_columns.add(col)
                 yield from column_edges
+            # Production exchanges are implicit for nodes of the allowed types which have none.
             # After all edges, so `flagged_columns` is complete
-            for (code,) in implicit_production_qs:
-                row = get_id((self.name, code))
+            produced = {
+                code
+                for (code,) in ExchangeDataset.select(ExchangeDataset.output_code)
+                .where(
+                    ExchangeDataset.output_database == self.name,
+                    ExchangeDataset.type << labels.technosphere_positive_edge_types,
+                )
+                .distinct()
+                .tuples()
+            }
+            implicit_types = set(labels.implicit_production_allowed_node_types)
+            for code, (row, type_) in targets.items():
+                if type_ not in implicit_types or code in produced:
+                    continue
                 reference = row not in flagged_columns
                 flagged_columns.add(row)
                 yield {"row": row, "amount": 1, "reference": reference}
@@ -1514,14 +1574,8 @@ Here are the type values usually used for nodes:
             dict_iterator=technosphere_iterator(),
         )
 
-        num_processes = (
-            ActivityDataset.select()
-            .where(
-                ActivityDataset.database == self.name,
-                ActivityDataset.type << labels.process_node_types,
-            )
-            .count()
-        )
+        process_types = set(labels.process_node_types)
+        num_processes = sum(type_ in process_types for _, type_ in targets.values())
         if len(flagged_columns) < num_processes:
             stdout_feedback_logger.warning(
                 f"{num_processes - len(flagged_columns)} of {num_processes} processes in "
